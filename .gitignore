@@ -1,0 +1,11 @@
+# macOS
+.DS_Store
+
+# Editor / IDE cruft
+*~
+.vscode/
+
+# Python / MicroPython bytecode
+__pycache__/
+*.pyc
+*.mpy
