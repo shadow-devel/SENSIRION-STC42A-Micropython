@@ -19,31 +19,58 @@ Expected REPL output (once per second):
 
 from machine import I2C, Pin
 import time
-from stc42a import STC42A, decode_status, STC42ANoDataError
+from stc42a import STC42A, decode_status, STC42AError, STC42ANoDataError
 
 i2c = I2C(0, scl=Pin(1), sda=Pin(0), freq=100_000)
 sensor = STC42A(i2c)
 
-if not sensor.is_connected():
-    raise SystemExit("STC42A not found - check wiring and I2C address.")
+if not sensor.begin():
+    raise RuntimeError("STC42A not found - check wiring and I2C address.")
 
 product, serial = sensor.read_product_info()
 print("STC42A found. product=0x%x serial=0x%x" % (product, serial))
 
-# Configure compensation BEFORE starting the measurement.
-sensor.use_sht_compensation()          # pull RH/T from the on-board SHT41A-AD1B
-sensor.enable_pressure_compensation()  # optional: provide ambient pressure
-sensor.set_pressure(1013)              # hPa (defaults to 1013 if not set)
+INTERVAL_MS = 1000                     # sample once per second
+NO_DATA_LIMIT_MS = 3 * INTERVAL_MS     # no sample for this long means a fault
 
-# Sample once per second.
-sensor.start_continuous_measurement(1000)
+
+def start_sensor():
+    """Configure compensation and start measuring.
+
+    Also used to recover from a fault: a sensor reset clears the compensation
+    settings as well as the measurement.
+    """
+    sensor.stop_measurement()              # setup is not allowed while measuring
+    # Configure compensation BEFORE starting the measurement.
+    sensor.use_sht_compensation()          # pull RH/T from the on-board SHT41A-AD1B
+    sensor.enable_pressure_compensation()  # optional: provide ambient pressure
+    sensor.set_pressure(1013)              # hPa (defaults to 1013 if not set)
+    sensor.start_continuous_measurement(INTERVAL_MS)
+
+
+start_sensor()
+last_sample = time.ticks_ms()
 
 while True:
     try:
         m = sensor.read_measurement()
-    except STC42ANoDataError:
-        time.sleep_ms(50)              # no fresh sample yet
+    except STC42AError as exc:
+        # A missing sample now and then is normal; a long gap is not. The sensor
+        # has probably reset or lost power, so set it up again.
+        if time.ticks_diff(time.ticks_ms(), last_sample) > NO_DATA_LIMIT_MS:
+            print("No data from the sensor - restarting it.")
+            try:
+                start_sensor()
+            except STC42AError as setup_exc:
+                print("Sensor setup failed:", setup_exc)
+            last_sample = time.ticks_ms()
+        elif isinstance(exc, STC42ANoDataError):
+            time.sleep_ms(50)              # no fresh sample yet
+        else:
+            print("Read error:", exc)
+            time.sleep(1)
         continue
+    last_sample = time.ticks_ms()
 
     print("H2: %.2f vol%%  T: %.2f C  RH: %.1f %%  P: %.0f hPa  status: 0x%04X" % (
         m["h2"], m["temperature"], m["humidity"], m["pressure"], m["status"]))
@@ -51,4 +78,4 @@ while True:
     for message in decode_status(m["status"]):
         print("  ! " + message)
 
-    time.sleep(1)
+    time.sleep_ms(INTERVAL_MS)

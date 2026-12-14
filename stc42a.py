@@ -14,13 +14,17 @@ Bus: I2C up to 1 MHz (Standard / Fast / Fast-mode Plus). Clock stretching is
 
 Typical use (Raspberry Pi Pico):
 
+    import time
     from machine import I2C, Pin
     from stc42a import STC42A
 
     i2c = I2C(0, scl=Pin(1), sda=Pin(0), freq=100_000)
     sensor = STC42A(i2c)
+    if not sensor.begin():
+        raise RuntimeError("STC42A not found")
     sensor.use_sht_compensation()
     sensor.start_continuous_measurement(1000)
+    time.sleep_ms(1100)  # wait for the first sample
     m = sensor.read_measurement()
     print(m["h2"], "vol%")
 
@@ -106,6 +110,11 @@ _CMD_GET_SHT_SERIAL = 0x2A01
 _GENERAL_CALL_ADDRESS = 0x00
 _SOFT_RESET_COMMAND = 0x06
 
+# The sensor only ACKs again once the previous command has finished (Section
+# 3.2). Most commands take < 1 ms (Table 12); starting a measurement ~78 ms.
+_COMMAND_TIME_MS = 1
+_MEASUREMENT_TIME_MS = 80
+
 
 class STC42AError(Exception):
     """Base class for all STC42A driver errors."""
@@ -172,6 +181,12 @@ def temperature_to_ticks(temperature_c):
     return max(0, min(65535, ticks))
 
 
+def _check_range(name, value, low, high):
+    """Raise ValueError unless low <= value <= high (NaN always fails)."""
+    if not low <= value <= high:
+        raise ValueError("%s out of range (%s..%s): %s" % (name, low, high, value))
+
+
 def decode_status(status):
     """Return a list of human-readable strings for the set status-word flags."""
     return [msg for mask, msg in _STATUS_MESSAGES if status & mask]
@@ -187,8 +202,27 @@ class STC42A:
         self.scale_factor = DEFAULT_SCALE_FACTOR
 
     # ----- probing -----
+    def begin(self):
+        """Bring the sensor to a known idle state and probe it.
+
+        Wakes the sensor, leaves low-power mode and stops any running measurement
+        (it may still be running after an MCU-only reset). Returns True if an
+        STC42A responds with the expected product ID.
+        """
+        self.exit_sleep_mode()
+        for command in (self.exit_low_power_mode, self.stop_measurement):
+            try:
+                command()
+            except STC42AError:
+                pass  # the probe below decides
+        return self.is_connected()
+
     def is_connected(self):
-        """Return True if an STC42A responds with the expected product ID."""
+        """Return True if an idle STC42A responds with the expected product ID.
+
+        The sensor does not answer this while measuring or asleep, so use begin()
+        at start-up.
+        """
         try:
             return (self.read_product_number() >> 8) == PRODUCT_ID
         except STC42AError:
@@ -197,9 +231,9 @@ class STC42A:
     # ----- measurement control (Sections 3.4.1 - 3.4.3) -----
     def start_continuous_measurement(self, interval_ms=1000):
         """Start continuous measurement. interval_ms is 1000..65535 (clamped)."""
-        if interval_ms < 1000:
-            interval_ms = 1000
+        interval_ms = max(1000, min(65535, int(interval_ms)))
         self._send_command_arg(_CMD_START_MEASUREMENT, interval_ms)
+        _sleep_ms(_MEASUREMENT_TIME_MS)  # no commands are accepted while starting
 
     def start_single_measurement(self):
         """Trigger one measurement (argument 0). Data is ready after ~78 ms."""
@@ -208,7 +242,7 @@ class STC42A:
     def measure_single_shot(self):
         """Trigger one measurement, wait ~78 ms, and return the decoded result."""
         self.start_single_measurement()
-        _sleep_ms(80)
+        _sleep_ms(_MEASUREMENT_TIME_MS)
         return self.read_measurement()
 
     def read_measurement(self):
@@ -256,6 +290,8 @@ class STC42A:
 
     def set_humidity(self, relative_humidity):
         """Write the RH value (%RH) used for manual compensation."""
+        # Encodable range; the sensor itself clips to 0..100 %RH (Section 3.5).
+        _check_range("humidity", relative_humidity, -6, 119)
         self._send_command_arg(_CMD_SET_HUMIDITY, humidity_to_ticks(relative_humidity))
 
     def enable_manual_temperature_compensation(self):
@@ -264,6 +300,8 @@ class STC42A:
 
     def set_temperature(self, temperature_c):
         """Write the T value (degC) used for AH calculation."""
+        # Encodable range; the sensor itself clips to -42.5..+107.5 degC.
+        _check_range("temperature", temperature_c, -45, 130)
         self._send_command_arg(_CMD_SET_TEMPERATURE, temperature_to_ticks(temperature_c))
 
     def enable_pressure_compensation(self):
@@ -272,8 +310,8 @@ class STC42A:
 
     def set_pressure(self, pressure_hpa):
         """Write the ambient pressure (hPa) used for density compensation."""
-        ticks = max(0, min(65535, int(round(pressure_hpa))))  # tick == hPa
-        self._send_command_arg(_CMD_SET_PRESSURE, ticks)
+        _check_range("pressure", pressure_hpa, 500, 1200)
+        self._send_command_arg(_CMD_SET_PRESSURE, int(round(pressure_hpa)))  # tick == hPa
 
     # ----- low-power mode & alerts (Section 3.4.4) -----
     def enable_low_power_mode(self):
@@ -286,17 +324,11 @@ class STC42A:
 
     def set_alert_upper_threshold(self, h2_vol_percent):
         """Set the upper H2 alert threshold (vol%). 0 disables the upper test."""
-        self._send_command_arg(
-            _CMD_SET_ALERT_UPPER,
-            h2_vol_percent_to_ticks(h2_vol_percent, self.scale_factor),
-        )
+        self._set_alert_threshold(_CMD_SET_ALERT_UPPER, h2_vol_percent)
 
     def set_alert_lower_threshold(self, h2_vol_percent):
         """Set the lower H2 alert threshold (vol%). 0 disables the lower test."""
-        self._send_command_arg(
-            _CMD_SET_ALERT_LOWER,
-            h2_vol_percent_to_ticks(h2_vol_percent, self.scale_factor),
-        )
+        self._set_alert_threshold(_CMD_SET_ALERT_LOWER, h2_vol_percent)
 
     def disable_alerts(self):
         """Clear both alert thresholds (0x0000), disabling the alarm function."""
@@ -306,6 +338,8 @@ class STC42A:
     # ----- calibration (Sections 3.4.7 / 3.4.8) -----
     def perform_forced_recalibration(self, reference_vol_percent=0.0):
         """Force the current reading to a known reference (default 0 vol% H2)."""
+        # Limit to the sensor's measuring range: the result is written to EEPROM.
+        _check_range("reference", reference_vol_percent, 0, 40)
         self._send_command_arg(
             _CMD_FORCED_RECALIBRATION,
             h2_vol_percent_to_ticks(reference_vol_percent, self.scale_factor),
@@ -365,9 +399,16 @@ class STC42A:
         self.scale_factor = float(sf)
 
     # ----- private I2C primitives -----
+    def _write(self, payload):
+        acks = self.i2c.writeto(self.address, payload)
+        # Some ports (e.g. RP2) report a NACKed data byte only as a short count.
+        if acks is not None and acks != len(payload):
+            raise OSError("NACK after %d of %d bytes" % (acks, len(payload)))
+        _sleep_ms(_COMMAND_TIME_MS)
+
     def _send_command(self, cmd):
         try:
-            self.i2c.writeto(self.address, bytes([cmd >> 8, cmd & 0xFF]))
+            self._write(bytes([cmd >> 8, cmd & 0xFF]))
         except OSError as exc:
             raise STC42AI2CError("write 0x%04X failed: %s" % (cmd, exc))
 
@@ -375,9 +416,22 @@ class STC42A:
         arg_bytes = bytes([(arg >> 8) & 0xFF, arg & 0xFF])
         payload = bytes([cmd >> 8, cmd & 0xFF]) + arg_bytes + bytes([crc8(arg_bytes)])
         try:
-            self.i2c.writeto(self.address, payload)
+            self._write(payload)
         except OSError as exc:
             raise STC42AI2CError("write 0x%04X arg=%d failed: %s" % (cmd, arg, exc))
+
+    def _set_alert_threshold(self, cmd, h2_vol_percent):
+        # Raw 0x0000 switches the test off, whereas 0 vol% would convert to 16384.
+        if h2_vol_percent == 0:
+            self._send_command_arg(cmd, 0x0000)
+            return
+        # Reject values that cannot be encoded, including any that would become
+        # raw 0 and silently disable the alarm.
+        _check_range("threshold", h2_vol_percent,
+                     h2_ticks_to_vol_percent(1, self.scale_factor),
+                     h2_ticks_to_vol_percent(65535, self.scale_factor))
+        self._send_command_arg(
+            cmd, h2_vol_percent_to_ticks(h2_vol_percent, self.scale_factor))
 
     def _read_words(self, count):
         try:
