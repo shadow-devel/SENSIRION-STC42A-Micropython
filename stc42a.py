@@ -181,6 +181,12 @@ def temperature_to_ticks(temperature_c):
     return max(0, min(65535, ticks))
 
 
+def serial_to_str(serial_number):
+    """Convert the 64-bit STC42A serial number to its ASCII text."""
+    chars = [(serial_number >> shift) & 0xFF for shift in range(56, -1, -8)]
+    return "".join(chr(c) if 32 <= c < 127 else "?" for c in chars if c)
+
+
 def _check_range(name, value, low, high):
     """Raise ValueError unless low <= value <= high (NaN always fails)."""
     if not low <= value <= high:
@@ -250,6 +256,9 @@ class STC42A:
 
         Returns a dict with keys: h2 (vol%), temperature (degC), humidity (%RH),
         pressure (hPa), status (int), scale_factor (float).
+        temperature is the T used for absolute-humidity compensation: the SHT
+        value, the last set_temperature() value, or (default) the internal sensor.
+        scale_factor is as reported; if 0, h2 uses the last known value instead.
         Raises STC42ANoDataError if no fresh sample is available.
         """
         w = self._read_command(_CMD_READ_MEASUREMENT, 6, 2)
@@ -262,7 +271,7 @@ class STC42A:
             "humidity": ticks_to_humidity(w[2]),
             "pressure": float(w[3]),
             "status": w[4],
-            "scale_factor": sf,
+            "scale_factor": float(sf_raw),
         }
 
     def stop_measurement(self):
@@ -378,7 +387,11 @@ class STC42A:
 
     # ----- sensor information (Sections 3.4.11 / 3.4.12) -----
     def read_product_info(self):
-        """Return (product_number, serial_number) as a 32-bit and 64-bit int."""
+        """Return (product_number, serial_number) as a 32-bit and 64-bit int.
+
+        The serial number holds 8 ASCII characters, first character in the top
+        byte; use serial_to_str() to display it.
+        """
         w = self._read_command(_CMD_READ_PRODUCT_INFO, 6, 5)
         product_number = (w[0] << 16) | w[1]
         serial_number = (w[2] << 48) | (w[3] << 32) | (w[4] << 16) | w[5]
@@ -390,7 +403,7 @@ class STC42A:
 
     def read_sht_serial_number(self):
         """Return the 32-bit serial number of the on-board SHT41A-AD1B."""
-        w = self._read_command(_CMD_GET_SHT_SERIAL, 2, 13)
+        w = self._read_command(_CMD_GET_SHT_SERIAL, 2, 20)  # ~13 ms typ.
         return (w[0] << 16) | w[1]
 
     # ----- scale factor -----

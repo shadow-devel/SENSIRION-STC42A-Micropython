@@ -146,11 +146,11 @@ H2: 0.01 vol%  T: 24.9 C
 | Key | Type | Description |
 |-----|------|-------------|
 | `"h2"` | `float` | H₂ concentration in **vol%** |
-| `"temperature"` | `float` | Internal temperature in **°C** |
+| `"temperature"` | `float` | T used for absolute-humidity compensation in **°C**: the SHT41A-AD1B value, the last `set_temperature()` value, or the internal sensor by default |
 | `"humidity"` | `float` | RH used for compensation in **%RH** |
 | `"pressure"` | `float` | Pressure used for compensation in **hPa** |
 | `"status"` | `int` | Raw status word (see [Status Word Reference](#status-word-reference)) |
-| `"scale_factor"` | `float` | Live scale factor (SF) |
+| `"scale_factor"` | `float` | Scale factor (SF) as reported. If 0, `h2` was computed with the last known SF |
 
 ```python
 m = sensor.read_measurement()
@@ -351,9 +351,14 @@ sensor.set_pressure(1013)
 
 ### Low-Power Mode & Alerts
 
-In low-power mode the sensor samples autonomously at very low current and pulls
+In low-power mode the sensor samples autonomously at low current and pulls
 the **INTR pin LOW** when the concentration crosses a threshold. There is **no
 data output** in this mode.
+
+> **Current depends on the sampling interval.** The datasheet gives 7 µA at 0.03 Hz
+> (about every 33 s) and 21 µA at 0.1 Hz (every 10 s). The examples sample every
+> second, which detects H₂ sooner but uses much more; the datasheet gives no
+> low-power figure for 1 Hz.
 
 #### `enable_low_power_mode()`
 
@@ -478,12 +483,13 @@ command `0x06`).
 read_product_info() -> (product_number, serial_number)
 ```
 
-Returns a tuple of the 32-bit product number and 64-bit unique serial number.
+Returns a tuple of the 32-bit product number and 64-bit unique serial number. The
+serial number holds **8 ASCII characters**; use `serial_to_str()` to display it.
 
 ```python
 pn, sn = sensor.read_product_info()
 print("0x%x" % pn)   # 0x8030103
-print("0x%x" % sn)   # e.g. 0xa1b2c3d4e5f60718
+print(serial_to_str(sn))   # e.g. 12345678
 ```
 
 #### `read_product_number()`
@@ -532,7 +538,7 @@ sensor.set_scale_factor(40.0)  # override if needed
 These are importable directly from `stc42a` and need no instance:
 
 ```python
-from stc42a import (crc8, decode_status,
+from stc42a import (crc8, decode_status, serial_to_str,
                     h2_ticks_to_vol_percent, h2_vol_percent_to_ticks,
                     ticks_to_humidity, humidity_to_ticks,
                     ticks_to_temperature, temperature_to_ticks)
@@ -547,6 +553,7 @@ from stc42a import (crc8, decode_status,
 | `humidity_to_ticks(rh)` | `int` | `humidity_to_ticks(50)` → `29360` |
 | `ticks_to_temperature(ticks)` | `float` | `ticks_to_temperature(26214)` → `25.0` |
 | `temperature_to_ticks(t)` | `int` | `temperature_to_ticks(25)` → `26214` |
+| `serial_to_str(serial)` | `str` | `serial_to_str(0x3132333435363738)` → `'12345678'` |
 | `decode_status(status)` | `list[str]` | `decode_status(0x0800)` → `['VDD out of limits ...']` |
 
 ```python

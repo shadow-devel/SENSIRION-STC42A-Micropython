@@ -1,7 +1,7 @@
 """
 low_power_alert.py - Low-power autonomous monitoring with a hardware interrupt.
 
-The STC42A samples on its own at very low current and pulls the INTR pin LOW
+The STC42A samples on its own at low current and pulls the INTR pin LOW
 when the H2 concentration crosses a configured threshold, waking the Pico.
 In low-power mode there is NO data output; after a wake-up you exit low-power
 mode and take a normal measurement to read the actual concentration.
@@ -22,6 +22,12 @@ import time
 from stc42a import (STC42A, STC42AError, STATUS_ERROR_MASK, decode_status)
 
 H2_LIMIT = 2.0  # upper alert threshold, vol% H2
+
+# Current depends on how often it samples: the datasheet gives 7 uA at
+# 0.03 Hz (about every 33 s) and 21 uA at 0.1 Hz (every 10 s). Sampling every second
+# detects H2 sooner but uses much more. The datasheet gives no figure for that.
+# Intervals other than 1000 ms may also affect accuracy and sensor lifetime.
+SAMPLE_INTERVAL_MS = 1000
 
 i2c = I2C(0, scl=Pin(1), sda=Pin(0), freq=100_000)
 sensor = STC42A(i2c)
@@ -61,7 +67,7 @@ def arm_monitoring():
         sensor.set_alert_upper_threshold(H2_LIMIT)
         # sensor.set_alert_lower_threshold(-1.0)   # (optional) lower limit
         alert_flag = False
-        sensor.start_continuous_measurement(1000)  # clears the alarm
+        sensor.start_continuous_measurement(SAMPLE_INTERVAL_MS)  # clears the alarm
     except STC42AError as exc:
         print("Arming failed, will retry:", exc)
         return False

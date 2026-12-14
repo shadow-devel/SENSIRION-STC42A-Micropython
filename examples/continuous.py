@@ -11,7 +11,7 @@ Copy stc42a.py to the Pico, then run this file.
 
 Expected REPL output (once per second):
 
-    STC42A found. product=0x8030103 serial=0xa1b2c3d4e5f60718
+    STC42A found. product=0x8030103 serial=12345678
     H2: 0.02 vol%  T: 24.86 C  RH: 41.3 %  P: 1013 hPa  status: 0x0000
     H2: 0.01 vol%  T: 24.88 C  RH: 41.2 %  P: 1013 hPa  status: 0x0000
     ...
@@ -19,7 +19,8 @@ Expected REPL output (once per second):
 
 from machine import I2C, Pin
 import time
-from stc42a import STC42A, decode_status, STC42AError, STC42ANoDataError
+from stc42a import (STC42A, STC42AError, STC42ANoDataError, decode_status,
+                    serial_to_str)
 
 i2c = I2C(0, scl=Pin(1), sda=Pin(0), freq=100_000)
 sensor = STC42A(i2c)
@@ -28,7 +29,7 @@ if not sensor.begin():
     raise RuntimeError("STC42A not found - check wiring and I2C address.")
 
 product, serial = sensor.read_product_info()
-print("STC42A found. product=0x%x serial=0x%x" % (product, serial))
+print("STC42A found. product=0x%x serial=%s" % (product, serial_to_str(serial)))
 
 INTERVAL_MS = 1000                     # sample once per second
 NO_DATA_LIMIT_MS = 3 * INTERVAL_MS     # no sample for this long means a fault

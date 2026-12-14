@@ -14,7 +14,7 @@ Board: Raspberry Pi Pico (SDA -> GP0, SCL -> GP1).
 Expected REPL output:
 
     STC42A product number : 0x8030103
-    STC42A serial number  : 0xa1b2c3d4e5f60718
+    STC42A serial number  : 12345678
     SHT41A-AD1B serial    : 0x1234abcd
     ASC enabled (default).
     FRC skipped (set RUN_FRC = True to recalibrate in clean air).
@@ -24,7 +24,7 @@ Expected REPL output:
 
 from machine import I2C, Pin
 import time
-from stc42a import STC42A, decode_status
+from stc42a import STC42A, decode_status, serial_to_str
 
 # Set to True ONLY in known hydrogen-free air. FRC overwrites the zero point stored
 # in the sensor's EEPROM; with H2 present, all later readings will be too low.
@@ -41,7 +41,7 @@ if not sensor.begin():
 # --- Identity ---
 product, serial = sensor.read_product_info()
 print("STC42A product number : 0x%x" % product)
-print("STC42A serial number  : 0x%x" % serial)
+print("STC42A serial number  : %s" % serial_to_str(serial))
 print("SHT41A-AD1B serial    : 0x%x" % sensor.read_sht_serial_number())
 
 # --- Calibration controls ---
