@@ -103,13 +103,13 @@ Continuous measurement with automatic SHT41A-AD1B compensation:
 ```python
 from machine import I2C, Pin
 import time
-from stc42a import STC42A, STC42ANoDataError
+from stc42a import STC42A, STC42AError, STC42ANoDataError
 
 i2c = I2C(0, scl=Pin(1), sda=Pin(0), freq=100_000)
 sensor = STC42A(i2c)
 
-if not sensor.is_connected():
-    raise SystemExit("STC42A not found!")
+if not sensor.begin():
+    raise RuntimeError("STC42A not found!")
 
 sensor.use_sht_compensation()          # pull RH/T from the on-board SHT41A-AD1B
 sensor.start_continuous_measurement(1000)  # 1 sample/second
@@ -118,7 +118,11 @@ while True:
     try:
         m = sensor.read_measurement()
     except STC42ANoDataError:
-        time.sleep_ms(50)
+        time.sleep_ms(50)      # no fresh sample yet
+        continue
+    except STC42AError as exc:
+        print("Read error:", exc)
+        time.sleep(1)
         continue
     print("H2: %.2f vol%%  T: %.1f C" % (m["h2"], m["temperature"]))
     time.sleep(1)
@@ -142,11 +146,11 @@ H2: 0.01 vol%  T: 24.9 C
 | Key | Type | Description |
 |-----|------|-------------|
 | `"h2"` | `float` | H₂ concentration in **vol%** |
-| `"temperature"` | `float` | Internal temperature in **°C** |
+| `"temperature"` | `float` | T used for absolute-humidity compensation in **°C**: the SHT41A-AD1B value, the last `set_temperature()` value, or the internal sensor by default |
 | `"humidity"` | `float` | RH used for compensation in **%RH** |
 | `"pressure"` | `float` | Pressure used for compensation in **hPa** |
 | `"status"` | `int` | Raw status word (see [Status Word Reference](#status-word-reference)) |
-| `"scale_factor"` | `float` | Live scale factor (SF) |
+| `"scale_factor"` | `float` | Scale factor (SF) as reported. If 0, `h2` was computed with the last known SF |
 
 ```python
 m = sensor.read_measurement()
@@ -173,19 +177,33 @@ sensor = STC42A(i2c)                              # 0x29 (default)
 sensor2 = STC42A(i2c, address=0x2A)               # alternate address
 ```
 
+#### `begin()`
+
+```python
+begin() -> bool
+```
+
+Call this once at start-up. Wakes the sensor, leaves low-power mode and **stops any
+running measurement**, then returns `True` if an STC42A responds with the expected
+product ID (`0x080301xx`). This lets it find a sensor that kept running through an
+MCU-only reset. Never raises.
+
+```python
+if not sensor.begin():
+    raise RuntimeError("Sensor not detected")
+```
+
+> Don't use `raise SystemExit(...)` here: MicroPython does not print its message.
+
 #### `is_connected()`
 
 ```python
 is_connected() -> bool
 ```
 
-Returns `True` if an STC42A responds with the expected product ID
-(`0x080301xx`). Never raises.
-
-```python
-if not sensor.is_connected():
-    raise SystemExit("Sensor not detected")
-```
+Same probe without changing the sensor's state. The sensor does not answer it while
+measuring or asleep, so it returns `False` then even if the sensor is fine. Never
+raises.
 
 ---
 
@@ -194,7 +212,9 @@ if not sensor.is_connected():
 #### `start_continuous_measurement(interval_ms=1000)`
 
 Starts autonomous periodic measurement. `interval_ms` is **1000–65535** ms;
-values below 1000 are clamped. Configure compensation **before** calling this.
+values outside that range are clamped. Configure compensation **before** calling
+this. The call blocks for ~80 ms, because the sensor accepts no commands while a
+measurement is starting.
 
 ```python
 sensor.start_continuous_measurement(1000)   # 1 Hz (recommended)
@@ -287,7 +307,8 @@ Switches to manual RH compensation (default 0 %RH until set; command `0x264A`).
 
 #### `set_humidity(relative_humidity)`
 
-Writes the RH (%RH) used for compensation (command `0xE00B`).
+Writes the RH (%RH) used for compensation (command `0xE00B`). NaN or values outside
+−6…119 %RH raise `ValueError`; the sensor clips the rest to 0–100 %RH.
 
 ```python
 sensor.enable_manual_humidity_compensation()
@@ -300,7 +321,8 @@ Switches to manual T compensation (default: internal T sensor; command `0x2623`)
 
 #### `set_temperature(temperature_c)`
 
-Writes the T (°C) used for the AH calculation (command `0xE000`).
+Writes the T (°C) used for the AH calculation (command `0xE000`). NaN or values
+outside −45…130 °C raise `ValueError`; the sensor clips the rest to −42.5…+107.5 °C.
 
 ```python
 sensor.enable_manual_temperature_compensation()
@@ -314,8 +336,8 @@ power-up; command `0x2698`).
 
 #### `set_pressure(pressure_hpa)`
 
-Writes the ambient pressure (hPa). Internally clipped to 500–1200 hPa by the
-sensor (command `0xE016`).
+Writes the ambient pressure (command `0xE016`). NaN or values outside the valid
+**500–1200 hPa** range raise `ValueError` and are not sent. Note the unit: hPa, not Pa.
 
 ```python
 sensor.enable_pressure_compensation()
@@ -329,9 +351,14 @@ sensor.set_pressure(1013)
 
 ### Low-Power Mode & Alerts
 
-In low-power mode the sensor samples autonomously at very low current and pulls
+In low-power mode the sensor samples autonomously at low current and pulls
 the **INTR pin LOW** when the concentration crosses a threshold. There is **no
 data output** in this mode.
+
+> **Current depends on the sampling interval.** The datasheet gives 7 µA at 0.03 Hz
+> (about every 33 s) and 21 µA at 0.1 Hz (every 10 s). The examples sample every
+> second, which detects H₂ sooner but uses much more; the datasheet gives no
+> low-power figure for 1 Hz.
 
 #### `enable_low_power_mode()`
 
@@ -340,12 +367,15 @@ measuring afterward with `start_continuous_measurement()`.
 
 #### `exit_low_power_mode()`
 
-Leaves low-power mode (command `0x3F11`).
+Leaves low-power mode (command `0x3F11`). The datasheet does not say that this stops
+the measurement, so call `stop_measurement()` next: starting, re-arming and
+compensation commands are not executed while measuring.
 
 #### `set_alert_upper_threshold(h2_vol_percent)`
 
 Sets the upper H₂ alert threshold in **vol%**. 0 disables the upper test
-(command `0x2787`).
+(command `0x2787`). Values that cannot be encoded (outside about −20…60 vol% at
+SF 40) raise `ValueError`.
 
 ```python
 sensor.set_alert_upper_threshold(2.0)    # alarm above +2 vol% H2
@@ -365,7 +395,8 @@ sensor.set_alert_lower_threshold(-1.0)   # alarm below -1 vol% H2
 Clears both thresholds to `0x0000`, disabling the alarm function.
 
 > The alarm is cleared by issuing a new start-measurement command. All status
-> error flags (except the baseline *warning*) also trigger the alarm pin.
+> error flags (except the baseline *warning*) also trigger the alarm pin, so check
+> `m["status"]` before treating an interrupt as a hydrogen alert.
 
 **INTR pin handling** (see `examples/low_power_alert.py`):
 
@@ -383,10 +414,17 @@ intr.irq(trigger=Pin.IRQ_FALLING, handler=on_alert)
 Corrects the sensor offset to a known reference (typically clean air,
 **0 vol% H₂**) after soldering/handling. Write correct RH/T/P and start a
 measurement first, with stable ambient conditions. The correction is stored in
-EEPROM and survives power cycles (command `0xE01D`).
+EEPROM and survives power cycles (command `0xE01D`). A reference outside 0–40 vol%
+raises `ValueError`.
+
+> **⚠ Warning:** Only run this in known hydrogen-free air (or at the stated
+> reference). With H₂ present it stores a wrong zero point, and later readings stay
+> too low until you recalibrate.
 
 ```python
 sensor.use_sht_compensation()
+sensor.enable_pressure_compensation()
+sensor.set_pressure(1013)                  # your actual ambient pressure in hPa
 sensor.start_continuous_measurement(1000)
 time.sleep_ms(1200)                        # let a measurement complete
 sensor.perform_forced_recalibration(0.0)   # declare "this is 0 vol% H2"
@@ -445,12 +483,13 @@ command `0x06`).
 read_product_info() -> (product_number, serial_number)
 ```
 
-Returns a tuple of the 32-bit product number and 64-bit unique serial number.
+Returns a tuple of the 32-bit product number and 64-bit unique serial number. The
+serial number holds **8 ASCII characters**; use `serial_to_str()` to display it.
 
 ```python
 pn, sn = sensor.read_product_info()
 print("0x%x" % pn)   # 0x8030103
-print("0x%x" % sn)   # e.g. 0xa1b2c3d4e5f60718
+print(serial_to_str(sn))   # e.g. 12345678
 ```
 
 #### `read_product_number()`
@@ -499,7 +538,7 @@ sensor.set_scale_factor(40.0)  # override if needed
 These are importable directly from `stc42a` and need no instance:
 
 ```python
-from stc42a import (crc8, decode_status,
+from stc42a import (crc8, decode_status, serial_to_str,
                     h2_ticks_to_vol_percent, h2_vol_percent_to_ticks,
                     ticks_to_humidity, humidity_to_ticks,
                     ticks_to_temperature, temperature_to_ticks)
@@ -514,6 +553,7 @@ from stc42a import (crc8, decode_status,
 | `humidity_to_ticks(rh)` | `int` | `humidity_to_ticks(50)` → `29360` |
 | `ticks_to_temperature(ticks)` | `float` | `ticks_to_temperature(26214)` → `25.0` |
 | `temperature_to_ticks(t)` | `int` | `temperature_to_ticks(25)` → `26214` |
+| `serial_to_str(serial)` | `str` | `serial_to_str(0x3132333435363738)` → `'12345678'` |
 | `decode_status(status)` | `list[str]` | `decode_status(0x0800)` → `['VDD out of limits ...']` |
 
 ```python
@@ -527,6 +567,7 @@ for message in decode_status(m["status"]):
 ## Exceptions
 
 All inherit from `STC42AError`, so you can catch them broadly or specifically.
+Out-of-range or NaN arguments raise the built-in `ValueError` instead.
 
 | Exception | Raised when |
 |-----------|-------------|
@@ -603,7 +644,9 @@ temperature, relative humidity, pressure, status, scale factor.**
   baseline for the H₂ calculation.
 - **`read_measurement()` raises `STC42ANoDataError` until a sample is ready.**
   In continuous mode at 1 Hz, catch it and retry, or pace your loop to the
-  interval. This is normal, not a fault.
+  interval. This is normal for up to a few intervals. If it lasts longer, treat it
+  as a fault: the sensor has probably reset, so configure compensation and start
+  again (see `examples/continuous.py`).
 - **First reading after power-up:** RH defaults to 0 %RH and P to 1013 hPa. For
   spec accuracy, configure compensation (and run an FRC in clean air after
   soldering) before trusting the H₂ value.

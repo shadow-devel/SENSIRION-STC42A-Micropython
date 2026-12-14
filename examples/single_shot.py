@@ -21,8 +21,8 @@ from stc42a import STC42A, STC42AError
 i2c = I2C(0, scl=Pin(1), sda=Pin(0), freq=100_000)
 sensor = STC42A(i2c)
 
-if not sensor.is_connected():
-    raise SystemExit("STC42A not found - check wiring.")
+if not sensor.begin():
+    raise RuntimeError("STC42A not found - check wiring.")
 
 # Use the on-board SHT41A-AD1B for RH/T compensation.
 sensor.use_sht_compensation()
